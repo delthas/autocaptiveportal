@@ -27,6 +27,7 @@ extra service or unit is needed.
   Inoui Normandie).
 - `_SNCF_WIFI_INOUI` — SNCF TGV Inoui train Wi-Fi.
 - `ASK4 WiFi` — ASK4 Wi-Fi (student accommodation, hotels, apartments).
+- `*WIFI-AIRPORT` — Paris Aéroport (CDG / Orly) Wi-Fi, operated by Hub One.
 
 ## Use
 

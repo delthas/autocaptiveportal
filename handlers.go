@@ -34,6 +34,7 @@ var handlers = map[string]Handler{
 	"NormandieTrainConnecte": {Metered: true, Login: normandieTrainConnecte},
 	"_SNCF_WIFI_INOUI":       {Metered: true, Login: sncfInoui},
 	"ASK4 WiFi":              {Login: ask4},
+	"*WIFI-AIRPORT":          {Metered: true, Login: parisAeroport},
 }
 
 func normandieTrainConnecte(ctx context.Context, info NetInfo) error {
@@ -136,4 +137,102 @@ func randAZ(n int) string {
 		b[i] = letters[rand.Intn(len(letters))]
 	}
 	return string(b)
+}
+
+// parisAeroport walks the Hub One captive portal funnel that serves the
+// `*WIFI-AIRPORT` SSID at Paris airports (CDG / Orly). The FortiGate
+// gateway intercepts HTTP and redirects into a 3-page welcome funnel;
+// gateway.php then returns a form pre-populated with the FortiGate auth
+// credentials, which we POST to flip the gate.
+func parisAeroport(ctx context.Context, info NetInfo) error {
+	page, cur, err := hubOneGet(ctx, info.Client, "http://detectportal.firefox.com/success.txt")
+	if err != nil {
+		return err
+	}
+
+	page, cur, err = hubOnePost(ctx, info.Client, cur, url.Values{
+		"freqForm_token": {extractHiddenInput(page, "freqForm_token")},
+		"frequency_form": {"2"},
+		"btnSubmitFreq":  {""},
+	})
+	if err != nil {
+		return err
+	}
+
+	page, cur, err = hubOnePost(ctx, info.Client, cur, url.Values{
+		"full_token": {extractHiddenInput(page, "full_token")},
+		"cond":       {"on"},
+	})
+	if err != nil {
+		return err
+	}
+
+	page, _, err = hubOnePost(ctx, info.Client, cur, url.Values{
+		"pubForm": {"pubForm"},
+	})
+	if err != nil {
+		return err
+	}
+
+	fgAction := extractFormAction(page)
+	if fgAction == "" {
+		return errors.New("gateway.php: no FortiGate form")
+	}
+	fgURL, err := url.Parse(fgAction)
+	if err != nil {
+		return err
+	}
+	_, _, err = hubOnePost(ctx, info.Client, fgURL, url.Values{
+		"magic":    {extractHiddenInput(page, "magic")},
+		"4Tredir":  {extractHiddenInput(page, "4Tredir")},
+		"username": {extractHiddenInput(page, "username")},
+		"password": {extractHiddenInput(page, "password")},
+	})
+	return err
+}
+
+func hubOneGet(ctx context.Context, client *http.Client, rawURL string) ([]byte, *url.URL, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, nil, fmt.Errorf("GET %s: status %d", rawURL, resp.StatusCode)
+	}
+	return body, resp.Request.URL, nil
+}
+
+func hubOnePost(ctx context.Context, client *http.Client, u *url.URL, form url.Values) ([]byte, *url.URL, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, nil, fmt.Errorf("POST %s: status %d", u.String(), resp.StatusCode)
+	}
+	return body, resp.Request.URL, nil
+}
+
+func extractFormAction(page []byte) string {
+	re := regexp.MustCompile(`<form[^>]*action="([^"]+)"`)
+	m := re.FindSubmatch(page)
+	if m == nil {
+		return ""
+	}
+	return htmlpkg.UnescapeString(string(m[1]))
 }
