@@ -28,6 +28,7 @@ extra service or unit is needed.
 - `_SNCF_WIFI_INOUI` — SNCF TGV Inoui train Wi-Fi.
 - `ASK4 WiFi` — ASK4 Wi-Fi (student accommodation, hotels, apartments).
 - `*WIFI-AIRPORT` — Paris Aéroport (CDG / Orly) Wi-Fi, operated by Hub One.
+- `IKEA WiFi` — IKEA store Wi-Fi, Aruba Cloud Guest + HPE securelogin.
 
 ## Use
 
