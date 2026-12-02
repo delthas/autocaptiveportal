@@ -29,6 +29,7 @@ extra service or unit is needed.
 - `ASK4 WiFi` — ASK4 Wi-Fi (student accommodation, hotels, apartments).
 - `*WIFI-AIRPORT` — Paris Aéroport (CDG / Orly) Wi-Fi, operated by Hub One.
 - `IKEA WiFi` — IKEA store Wi-Fi, Aruba Cloud Guest + HPE securelogin.
+- `_SNCF gare-gratuit` — SNCF train-station Wi-Fi, SmartWiFi platform.
 
 ## Use
 

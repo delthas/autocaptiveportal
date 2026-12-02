@@ -36,6 +36,7 @@ var handlers = map[string]Handler{
 	"ASK4 WiFi":              {Login: ask4},
 	"*WIFI-AIRPORT":          {Metered: true, Login: parisAeroport},
 	"IKEA WiFi":              {Login: ikea},
+	"_SNCF gare-gratuit":     {Login: sncfGare},
 }
 
 func normandieTrainConnecte(ctx context.Context, info NetInfo) error {
@@ -95,9 +96,10 @@ func ask4(ctx context.Context, info NetInfo) error {
 		return errors.New("guest-signup: missing _token")
 	}
 
+	pii := randPII()
 	form := url.Values{
-		"personal_details[firstname]": {randAZ(8)},
-		"personal_details[surname]":   {randAZ(8)},
+		"personal_details[firstname]": {pii.FirstName},
+		"personal_details[surname]":   {pii.LastName},
 		"personal_details[_token]":    {token},
 	}
 	req, err = http.NewRequestWithContext(ctx, http.MethodPost, signup, strings.NewReader(form.Encode()))
@@ -138,6 +140,20 @@ func randAZ(n int) string {
 		b[i] = letters[rand.Intn(len(letters))]
 	}
 	return string(b)
+}
+
+type pii struct {
+	FirstName string
+	LastName  string
+	Email     string
+}
+
+func randPII() pii {
+	return pii{
+		FirstName: randAZ(8),
+		LastName:  randAZ(8),
+		Email:     randAZ(8) + "@" + randAZ(6) + ".com",
+	}
 }
 
 // parisAeroport walks the Hub One captive portal funnel that serves the
@@ -314,4 +330,143 @@ func extractMetaRefresh(page []byte) string {
 		return ""
 	}
 	return string(m[1])
+}
+
+// sncfGare walks the SmartWiFi (app-v2.smartwifi.fr) portal that fronts
+// SNCF station Wi-Fi (`_SNCF gare-gratuit`). The real gate sits at
+// hotspot.wifi-gare.sncf.com:8090/authorize and requires a JWT bearer
+// token plus an externalId that only exists after walking the full session
+// state machine (ToU opt-in, fake PII submit, callback, page navigations).
+func sncfGare(ctx context.Context, info NetInfo) error {
+	const smartwifi = "https://app-v2.smartwifi.fr"
+	const authorizeURL = "https://hotspot.wifi-gare.sncf.com:8090/authorize"
+
+	page, cur, err := hubOneGet(ctx, info.Client, "http://detectportal.firefox.com/success.txt")
+	if err != nil {
+		return err
+	}
+	visitId := cur.Query().Get("visitId")
+	if visitId == "" {
+		return errors.New("sncfGare: no visitId in landing URL")
+	}
+
+	jwt := extractBearerToken(page)
+	zoneUuid := extractJSONString(page, "zoneUuid")
+	userIP := extractJSONString(page, "ip")
+	userMAC := extractJSONString(page, "macAddress")
+	touUuid, touLang, touCreatedAt := extractOptinDoc(page, "TERMS_AND_CONDITIONS")
+	ppUuid, ppLang, ppCreatedAt := extractOptinDoc(page, "PRIVACY_POLICY")
+	if jwt == "" || zoneUuid == "" || userIP == "" || userMAC == "" ||
+		touUuid == "" || ppUuid == "" {
+		return errors.New("sncfGare: missing landing-page values")
+	}
+
+	optinBody := fmt.Sprintf(`{"optins":[{"type":"termsOfUse","isAccepted":true,"documentVersions":[{"type":"TERMS_AND_CONDITIONS","uuid":%q,"languageUuid":%q,"createdAt":%q},{"type":"PRIVACY_POLICY","uuid":%q,"languageUuid":%q,"createdAt":%q}]},{"isAccepted":false,"type":"marketing"}]}`,
+		touUuid, touLang, touCreatedAt, ppUuid, ppLang, ppCreatedAt)
+	if err := postJSON(ctx, info.Client, smartwifi+"/api/session/optin?visitId="+visitId, smartwifi, optinBody); err != nil {
+		return err
+	}
+
+	pii := randPII()
+	formBody := fmt.Sprintf(`{"firstName":%q,"lastName":%q,"birthDate":"1980-01-01","email":%q,"country":"FR","postalCode":""}`,
+		pii.FirstName, pii.LastName, pii.Email)
+	if err := postJSON(ctx, info.Client, smartwifi+"/v1/api/auth/form?visitId="+visitId, smartwifi, formBody); err != nil {
+		return err
+	}
+	callbackResp, err := postJSONWithResp(ctx, info.Client, smartwifi+"/v1/api/auth/form/callback?visitId="+visitId, smartwifi, formBody)
+	if err != nil {
+		return err
+	}
+	externalId := extractJSONString(callbackResp, "externalId")
+	if externalId == "" {
+		return errors.New("sncfGare: no externalId in callback response")
+	}
+
+	if err := postJSON(ctx, info.Client, smartwifi+"/api/session/page?visitId="+visitId, smartwifi, `{"currentPageIndex":1}`); err != nil {
+		return err
+	}
+	if err := postJSON(ctx, info.Client, smartwifi+"/api/session/optin/marketing?visitId="+visitId, smartwifi, `{"isAccepted":false}`); err != nil {
+		return err
+	}
+	if err := postJSON(ctx, info.Client, smartwifi+"/api/session/page?visitId="+visitId, smartwifi, `{"currentPageIndex":2}`); err != nil {
+		return err
+	}
+	if err := postJSON(ctx, info.Client, smartwifi+"/api/session/page?visitId="+visitId, smartwifi, `{"currentPageIndex":3}`); err != nil {
+		return err
+	}
+
+	// Refresh the JWT: /connect/page re-issues it with a fresh exp.
+	freshPage, _, err := hubOneGet(ctx, info.Client, smartwifi+"/connect/page?visitId="+visitId)
+	if err != nil {
+		return err
+	}
+	if freshJWT := extractBearerToken(freshPage); freshJWT != "" {
+		jwt = freshJWT
+	}
+
+	authBody := fmt.Sprintf(`{"zoneUuid":%q,"user":{"ip":%q,"macAddress":%q,"optins":[],"email":%q,"lastName":%q,"firstName":%q,"externalId":%q,"loginType":"form"}}`,
+		zoneUuid, userIP, userMAC, pii.Email, pii.LastName, pii.FirstName, externalId)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, authorizeURL, strings.NewReader(authBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+jwt)
+	req.Header.Set("Origin", smartwifi)
+	resp, err := info.Client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("authorize: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func postJSON(ctx context.Context, client *http.Client, rawURL, origin, body string) error {
+	_, err := postJSONWithResp(ctx, client, rawURL, origin, body)
+	return err
+}
+
+func postJSONWithResp(ctx context.Context, client *http.Client, rawURL, origin, body string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json,text/plain,*/*")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("POST %s: status %d", rawURL, resp.StatusCode)
+	}
+	return respBody, nil
+}
+
+func extractBearerToken(page []byte) string {
+	re := regexp.MustCompile(`"authorization"\s*:\s*"Bearer\s+([^"]+)"`)
+	m := re.FindSubmatch(page)
+	if m == nil {
+		return ""
+	}
+	return string(m[1])
+}
+
+func extractOptinDoc(page []byte, docType string) (uuid, languageUuid, createdAt string) {
+	re := regexp.MustCompile(`"type":"` + regexp.QuoteMeta(docType) + `","uuid":"([^"]+)","languageUuid":"([^"]+)","createdAt":"([^"]+)"`)
+	m := re.FindSubmatch(page)
+	if m == nil {
+		return "", "", ""
+	}
+	return string(m[1]), string(m[2]), string(m[3])
 }
