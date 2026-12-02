@@ -37,6 +37,7 @@ var handlers = map[string]Handler{
 	"*WIFI-AIRPORT":          {Metered: true, Login: parisAeroport},
 	"IKEA WiFi":              {Login: ikea},
 	"_SNCF gare-gratuit":     {Login: sncfGare},
+	"EurostarTrainsWiFi":     {Metered: true, Login: eurostar},
 }
 
 func normandieTrainConnecte(ctx context.Context, info NetInfo) error {
@@ -469,4 +470,54 @@ func extractOptinDoc(page []byte, docType string) (uuid, languageUuid, createdAt
 		return "", "", ""
 	}
 	return string(m[1]), string(m[2]), string(m[3])
+}
+
+// eurostar handles onboard Eurostar Wi-Fi: the Laravel portal at
+// register.onboard.eurostar.com sets an XSRF-TOKEN cookie on the landing
+// GET; we URL-decode it and send it as the X-XSRF-TOKEN header on a POST
+// to /api/v1/auth/process with the minimal body the browser used.
+func eurostar(ctx context.Context, info NetInfo) error {
+	const landingURL = "https://register.onboard.eurostar.com/en/connecttoweb"
+	const authURL = "https://register.onboard.eurostar.com/api/v1/auth/process"
+
+	if _, _, err := hubOneGet(ctx, info.Client, "http://detectportal.firefox.com/success.txt"); err != nil {
+		return err
+	}
+
+	u, _ := url.Parse(landingURL)
+	var xsrf string
+	for _, c := range info.Client.Jar.Cookies(u) {
+		if c.Name == "XSRF-TOKEN" {
+			if v, err := url.PathUnescape(c.Value); err == nil {
+				xsrf = v
+			} else {
+				xsrf = c.Value
+			}
+			break
+		}
+	}
+	if xsrf == "" {
+		return errors.New("eurostar: no XSRF-TOKEN cookie")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, authURL, strings.NewReader(`{"limited":false}`))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json,text/plain,*/*")
+	req.Header.Set("X-XSRF-TOKEN", xsrf)
+	req.Header.Set("Origin", "https://register.onboard.eurostar.com")
+	req.Header.Set("Referer", landingURL)
+
+	resp, err := info.Client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("auth/process: status %d", resp.StatusCode)
+	}
+	return nil
 }

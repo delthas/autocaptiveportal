@@ -30,6 +30,7 @@ extra service or unit is needed.
 - `*WIFI-AIRPORT` — Paris Aéroport (CDG / Orly) Wi-Fi, operated by Hub One.
 - `IKEA WiFi` — IKEA store Wi-Fi, Aruba Cloud Guest + HPE securelogin.
 - `_SNCF gare-gratuit` — SNCF train-station Wi-Fi, SmartWiFi platform.
+- `EurostarTrainsWiFi` — Eurostar onboard Wi-Fi.
 
 ## Use
 
